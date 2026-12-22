@@ -7,6 +7,12 @@ const {execSync} = require('child_process');
 const {version:desiredVersion} = require('../package.json');
 const logger = require('pino')();
 const fs = require('fs');
+const crypto = require('crypto');
+
+/* Credentials that the seed data created with fixed, publicly known values before 0.9.16. Any database created from
+   that seed data still accepts them unless someone removed them, so every upgrade removes them. */
+const KNOWN_SEED_TOKENS = ['1cf2f4f4-64c4-4249-9a3e-5bb4cb597c2a', '38700987-c7a4-4685-a5bb-af378f9734de'];
+const KNOWN_SEED_WEBHOOK_SECRET = 'wh_secret_cJqgtMDPzDhhnjmaJH6Mtk';
 
 logger.info(`upgrade-jambonz-db: desired version ${desiredVersion}`);
 
@@ -37,6 +43,12 @@ if (rejectUnauthorized !== undefined || sslFilesProvided) {
   };
 }
 
+/* The mapping of version numbers to schema ints here is a little broken its fine for 0.x.x releasees but has been changes in the 10.x branch, so take note of the differece.
+The schema version is created by taking the minor number and multiplying it by 100 then concatenating the patch verison so 0.5.6 becomes 5006, major is asumed to always be zero for this line
+This should be followed even if a 0.10.x release was ever made as that would then become 1000x 
+This will also break if the patch version is greater than 9 eg 0.9.10 would become 90010, preventing a 0.10.x
+If we ever get to 0.9.9 and have more schema changes this needs some careful though.
+*/
 
 const sql = {
   '7006': [
@@ -235,9 +247,21 @@ const sql = {
     'ALTER TABLE voip_carriers ADD COLUMN trunk_type ENUM(\'static_ip\',\'auth\',\'reg\') NOT NULL DEFAULT \'static_ip\'',
     'ALTER TABLE predefined_carriers ADD COLUMN trunk_type ENUM(\'static_ip\',\'auth\',\'reg\') NOT NULL DEFAULT \'static_ip\'',
     'CREATE INDEX idx_sip_gateways_inbound_carrier ON sip_gateways (inbound,voip_carrier_sid)',
+  ],
+  9006: [
+    'ALTER TABLE sip_gateways ADD COLUMN remove_ice BOOLEAN NOT NULL DEFAULT 0',
+    'ALTER TABLE sip_gateways ADD COLUMN dtls_off BOOLEAN NOT NULL DEFAULT 0',
+    'CREATE INDEX idx_sip_gateways_inbound_lookup ON sip_gateways (inbound,netmask,ipv4)',
+    'CREATE INDEX idx_sip_gateways_inbound_netmask ON sip_gateways (inbound,netmask)',
+    'ALTER TABLE predefined_carriers ADD COLUMN trunk_type ENUM(\'static_ip\',\'auth\',\'reg\') NOT NULL DEFAULT \'static_ip\'',
+    'ALTER TABLE predefined_sip_gateways ADD COLUMN send_options_ping BOOLEAN NOT NULL DEFAULT 0',
+    'ALTER TABLE predefined_sip_gateways ADD COLUMN use_sips_scheme BOOLEAN NOT NULL DEFAULT 0',
+    'ALTER TABLE predefined_sip_gateways ADD COLUMN pad_crypto BOOLEAN NOT NULL DEFAULT 0',
+    'ALTER TABLE predefined_sip_gateways ADD COLUMN remove_ice BOOLEAN NOT NULL DEFAULT 0',
+    'ALTER TABLE predefined_sip_gateways ADD COLUMN dtls_off BOOLEAN NOT NULL DEFAULT 0',
+    'ALTER TABLE predefined_sip_gateways ADD COLUMN protocol ENUM(\'udp\',\'tcp\',\'tls\', \'tls/srtp\') NOT NULL DEFAULT \'udp\'',
   ]
 };
-
 const doIt = async() => {
   let connection;
   try {
@@ -272,6 +296,7 @@ const doIt = async() => {
         if (val < 9003) upgrades.push(...sql['9003']);
         if (val < 9004) upgrades.push(...sql['9004']);
         if (val < 9005) upgrades.push(...sql['9005']);
+        if (val < 9006) upgrades.push(...sql['9006']);
 
         // perform all upgrades
         logger.info({upgrades}, 'applying schema upgrades..');
@@ -285,6 +310,7 @@ const doIt = async() => {
         }
       }
       if (errors === 0) await connection.execute(`UPDATE schema_version SET version = '${desiredVersion}'`);
+      await removeKnownSeedCredentials(connection);
       await connection.end();
       logger.info(`schema migration to ${desiredVersion} completed with ${errors} errors`);
       return;
@@ -302,6 +328,30 @@ const doIt = async() => {
   } catch (err) {
     logger.error({err}, 'Error seeding database');
     process.exit(1);
+  }
+};
+
+const removeKnownSeedCredentials = async(connection) => {
+  try {
+    const [keys] = await connection.query(
+      'SELECT api_key_sid, account_sid, service_provider_sid FROM api_keys WHERE token IN (?)', [KNOWN_SEED_TOKENS]);
+    for (const k of keys) {
+      await connection.execute('DELETE FROM api_keys WHERE api_key_sid = ?', [k.api_key_sid]);
+      const scope = k.account_sid ? 'account' : (k.service_provider_sid ? 'service_provider' : 'admin');
+      logger.warn({scope, account_sid: k.account_sid, service_provider_sid: k.service_provider_sid},
+        'removed an API key whose value is publicly known (seed data); an application using it needs a new key');
+    }
+    const [accounts] = await connection.execute(
+      'SELECT account_sid FROM accounts WHERE webhook_secret = ?', [KNOWN_SEED_WEBHOOK_SECRET]);
+    for (const a of accounts) {
+      await connection.execute('UPDATE accounts SET webhook_secret = ? WHERE account_sid = ?',
+        [`wh_secret_${crypto.randomBytes(13).toString('hex')}`, a.account_sid]);
+      logger.warn({account_sid: a.account_sid},
+        'replaced a webhook secret whose value is publicly known (seed data); applications verifying signatures need the new one');
+    }
+    if (!keys.length && !accounts.length) logger.info('no publicly known seed credentials found');
+  } catch (err) {
+    logger.error({err}, 'Error removing publicly known seed credentials: remove them by hand (see the security advisory)');
   }
 };
 

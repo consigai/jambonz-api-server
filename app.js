@@ -7,7 +7,7 @@ const nocache = require('nocache');
 const rateLimit = require('express-rate-limit');
 const cors = require('cors');
 const passport = require('passport');
-const {verifyViewOnlyUser} = require('./lib/middleware');
+const {verifyViewOnlyUser, restrictResetToken} = require('./lib/middleware');
 const routes = require('./lib/routes');
 const Registrar = require('./lib/utils/registrar');
 const {followFailover} = require('./lib/utils/redis-failover');
@@ -76,7 +76,6 @@ const {
   lookupAppByPhoneNumber,
   lookupCarrierBySid,
   lookupSipGatewayBySid,
-  lookupSmppGatewayBySid,
   lookupClientByAccountAndUsername
 } = require('@jambonz/db-helpers')({
   host: process.env.JAMBONES_MYSQL_HOST,
@@ -84,7 +83,8 @@ const {
   port: process.env.JAMBONES_MYSQL_PORT || 3306,
   password: process.env.JAMBONES_MYSQL_PASSWORD,
   database: process.env.JAMBONES_MYSQL_DATABASE,
-  connectionLimit: process.env.JAMBONES_MYSQL_CONNECTION_LIMIT || 10
+  connectionLimit: process.env.JAMBONES_MYSQL_CONNECTION_LIMIT || 10,
+  stringifyObjects: true
 }, logger);
 const PORT = process.env.HTTP_PORT || 3000;
 const authStrategy = require('./lib/auth')(logger, retrieveKey);
@@ -121,7 +121,6 @@ app.locals = {
   lookupAppByPhoneNumber,
   lookupCarrierBySid,
   lookupSipGatewayBySid,
-  lookupSmppGatewayBySid,
   lookupClientByAccountAndUsername,
   queryCdrs,
   queryCdrsSP,
@@ -156,7 +155,8 @@ const limiter = rateLimit({
         const token = req.headers.authorization?.split(' ')[1] || '127.0.0.1';
         return token;
       case 'ip':
-        return req.headers['x-real-ip'];
+        // req.ip (not a raw header) so this respects trust proxy and cannot be spoofed by the client
+        return req.ip;
       default:
         return '127.0.0.1';
     }
@@ -200,9 +200,6 @@ app.use('/v1', unless(
     '/forgot-password',
     '/signin',
     '/login',
-    '/messaging',
-    '/outboundSMS',
-    '/AccountTest',
     '/InviteCodes',
     '/PredefinedCarriers'
   ], passport.authenticate('bearer', {session: false})));
@@ -212,18 +209,20 @@ app.use('/v1', unless(
     '/forgot-password',
     '/signin',
     '/login',
-    '/messaging',
-    '/outboundSMS',
-    '/AccountTest',
     '/InviteCodes',
     '/PredefinedCarriers',
     '/logout'
   ], verifyViewOnlyUser));
+/* a token minted from a password-reset link may only finish the reset */
+app.use('/v1', restrictResetToken);
 app.use('/', routes);
 app.use((err, req, res, next) => {
   logger.error(err, 'burped error');
-  res.status(err.status || 500).json({
-    msg: err.message
+  const status = err.status || 500;
+  /* app-authored 4xx messages are safe to return; a 5xx must not reflect a raw
+   * exception or driver message */
+  res.status(status).json({
+    msg: status >= 500 ? 'server error' : err.message
   });
 });
 logger.info(`listening for HTTP traffic on port ${PORT}`);
